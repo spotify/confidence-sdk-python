@@ -138,6 +138,7 @@ The SDK includes telemetry functionality that helps monitor SDK performance and 
 - **Default installation**: Telemetry is enabled automatically when protobuf dependencies are available
 - **Minimal installation**: Telemetry is automatically disabled when protobuf is not installed (see [minimal installation](#minimal-installation-without-telemetry))
 - **Manual control**: You can explicitly disable telemetry even when dependencies are available
+- **Delivery**: Telemetry is uploaded in the background, separately from resolve requests. Call `close()` (or `await close_async()`) on shutdown to flush buffered telemetry
 
 ### Disabling telemetry
 

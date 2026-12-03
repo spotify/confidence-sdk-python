@@ -10,6 +10,7 @@ from typing import (
     Dict,
     List,
     Optional,
+    Set,
     Type,
     Union,
     get_args,
@@ -19,6 +20,7 @@ from typing import (
 import requests
 import httpx
 from typing_extensions import TypeGuard
+import threading
 import time
 
 from confidence import __version__
@@ -39,6 +41,9 @@ GLOBAL_RESOLVE_API_ENDPOINT = "https://resolver.confidence.dev"
 
 # Default timeout in milliseconds (10 seconds)
 DEFAULT_TIMEOUT_MS = 10000
+
+# Strong refs so fire-and-forget telemetry tasks are not garbage collected.
+_pending_telemetry_tasks: Set["asyncio.Task[None]"] = set()
 
 Primitive = Union[str, int, float, bool, None]
 FieldType = Union[Primitive, List[Primitive], List["Object"], "Object"]
@@ -119,14 +124,80 @@ class Confidence:
         self._telemetry = Telemetry(__version__, disabled=disable_telemetry)
 
     def _get_resolve_headers(self) -> Dict[str, str]:
-        headers = {
+        return {
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        telemetry_header = self._telemetry.get_monitoring_header()
-        if telemetry_header:
-            headers["X-CONFIDENCE-TELEMETRY"] = telemetry_header
-        return headers
+
+    def _base_url(self) -> str:
+        if self._custom_resolve_base_url is not None:
+            return self._custom_resolve_base_url
+        return self._api_endpoint
+
+    def _telemetry_request(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "url": f"{self._base_url()}/v1/telemetry:upload",
+            "json": {"clientSecret": self._client_secret, "monitoring": payload},
+            "headers": self._get_resolve_headers(),
+            "timeout": None if self._timeout_ms is None else self._timeout_ms / 1000.0,
+        }
+
+    # Telemetry uploads are at-most-once: failures are logged and dropped.
+    def _upload_telemetry(self, payload: Optional[Dict[str, Any]]) -> None:
+        if payload is None:
+            return
+        try:
+            requests.post(**self._telemetry_request(payload))
+        except Exception as e:
+            self.logger.debug(f"Telemetry upload failed: {e}")
+
+    def _upload_telemetry_in_background(
+        self, payload: Optional[Dict[str, Any]]
+    ) -> None:
+        if payload is not None:
+            threading.Thread(
+                target=self._upload_telemetry, args=(payload,), daemon=True
+            ).start()
+
+    async def _upload_telemetry_async(self, payload: Optional[Dict[str, Any]]) -> None:
+        if payload is None:
+            return
+        try:
+            await self.async_client.post(**self._telemetry_request(payload))
+        except Exception as e:
+            self.logger.debug(f"Telemetry upload failed: {e}")
+
+    def _upload_telemetry_async_in_background(
+        self, payload: Optional[Dict[str, Any]]
+    ) -> None:
+        if payload is not None:
+            task = asyncio.create_task(self._upload_telemetry_async(payload))
+            _pending_telemetry_tasks.add(task)
+            task.add_done_callback(_pending_telemetry_tasks.discard)
+
+    def _add_trace(
+        self, trace_id: ProtoTraceId, duration_ms: int, status: ProtoStatus
+    ) -> None:
+        self._upload_telemetry_in_background(
+            self._telemetry.add_trace(trace_id, duration_ms, status)
+        )
+
+    def _add_trace_async(
+        self, trace_id: ProtoTraceId, duration_ms: int, status: ProtoStatus
+    ) -> None:
+        self._upload_telemetry_async_in_background(
+            self._telemetry.add_trace(trace_id, duration_ms, status)
+        )
+
+    def close(self) -> None:
+        """Uploads any buffered telemetry."""
+        self._upload_telemetry(self._telemetry.drain())
+
+    async def close_async(self) -> None:
+        """Uploads any buffered telemetry and awaits in-flight uploads."""
+        await self._upload_telemetry_async(self._telemetry.drain())
+        if _pending_telemetry_tasks:
+            await asyncio.gather(*_pending_telemetry_tasks, return_exceptions=True)
 
     def resolve_boolean_details(
         self, flag_key: str, default_value: bool
@@ -448,7 +519,7 @@ class Confidence:
 
             result = self._handle_resolve_response(response, flag_name)
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_SUCCESS,
@@ -456,7 +527,7 @@ class Confidence:
             return result
         except requests.exceptions.Timeout:
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_TIMEOUT,
@@ -468,13 +539,15 @@ class Confidence:
             raise TimeoutError()
         except requests.exceptions.RequestException as e:
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_ERROR,
             )
             self.logger.warning(f"Error resolving flag {flag_name}: {str(e)}")
             raise GeneralError(str(e))
+        finally:
+            self._upload_telemetry_in_background(self._telemetry.drain())
 
     async def _resolve_async(
         self, flag_name: FlagName, context: Dict[str, FieldType]
@@ -502,7 +575,7 @@ class Confidence:
             )
             result = self._handle_resolve_response(response, flag_name)
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace_async(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_SUCCESS,
@@ -510,7 +583,7 @@ class Confidence:
             return result
         except httpx.TimeoutException:
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace_async(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_TIMEOUT,
@@ -522,13 +595,15 @@ class Confidence:
             raise TimeoutError()
         except httpx.HTTPError as e:
             duration_ms = int((time.perf_counter() - start_time) * 1000)
-            self._telemetry.add_trace(
+            self._add_trace_async(
                 ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY,
                 duration_ms,
                 ProtoStatus.PROTO_STATUS_ERROR,
             )
             self.logger.warning(f"Error resolving flag {flag_name}: {str(e)}")
             raise GeneralError(str(e))
+        finally:
+            self._upload_telemetry_async_in_background(self._telemetry.drain())
 
     @staticmethod
     def _select(

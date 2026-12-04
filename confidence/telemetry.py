@@ -1,6 +1,7 @@
-import base64
-from queue import Queue
-from typing import Optional, Union, Any
+import json
+import threading
+from collections import deque
+from typing import Any, Deque, Dict, Optional, Tuple
 from typing_extensions import TypeAlias
 from enum import IntEnum
 
@@ -17,6 +18,7 @@ try:
     ProtoLibrary: TypeAlias = ProtoLibraryTraces.ProtoLibrary
     ProtoTraceId: TypeAlias = ProtoLibraryTraces.ProtoTraceId
     ProtoStatus: TypeAlias = ProtoLibraryTraces.ProtoTrace.ProtoRequestTrace.ProtoStatus
+    from google.protobuf.json_format import MessageToDict
 
     PROTOBUF_AVAILABLE = True
 except ImportError:
@@ -57,11 +59,16 @@ except ImportError:
             self.request_trace = None
 
 
+# Backend limit for one upload body, measured in uploaded JSON bytes.
+MAX_UPLOAD_BYTES = 256 * 1024
+
+
 class Telemetry:
     _instance: Optional["Telemetry"] = None
     _initialized: bool = False
     version: str
-    _traces_queue: Queue[ProtoTrace]
+    _traces: Deque[Tuple[Any, int]]
+    _buffered_bytes: int
     _disabled: bool
 
     def __new__(cls, version: str, disabled: bool = False) -> "Telemetry":
@@ -74,39 +81,55 @@ class Telemetry:
     def __init__(self, version: str, disabled: bool = False) -> None:
         if not self._initialized:
             self.version = version
-            self._traces_queue = Queue()
+            self._traces = deque()
+            self._buffered_bytes = 0
+            self._lock = threading.Lock()
             self._disabled = disabled
             self._initialized = True
 
     def add_trace(
         self, trace_id: ProtoTraceId, duration_ms: int, status: ProtoStatus
-    ) -> None:
+    ) -> Optional[Dict[str, Any]]:
+        """Buffers a trace. If it would push the buffer past MAX_UPLOAD_BYTES,
+        the current buffer is returned as a payload to upload first."""
         if self._disabled or not PROTOBUF_AVAILABLE:
-            return
+            return None
         trace = ProtoTrace()
         trace.id = trace_id
         request_trace = ProtoTrace.ProtoRequestTrace()
         request_trace.millisecond_duration = duration_ms
         request_trace.status = status
         trace.request_trace.CopyFrom(request_trace)
-        self._traces_queue.put(trace)
+        size = len(json.dumps(MessageToDict(trace)).encode())
+        with self._lock:
+            batch = None
+            if self._traces and self._buffered_bytes + size > MAX_UPLOAD_BYTES:
+                batch = self._drain_locked()
+            self._traces.append((trace, size))
+            self._buffered_bytes += size
+            while len(self._traces) > 1 and self._buffered_bytes > MAX_UPLOAD_BYTES:
+                self._buffered_bytes -= self._traces.popleft()[1]
+            return batch
 
-    def get_monitoring_header(self) -> str:
+    def drain(self) -> Optional[Dict[str, Any]]:
+        """Removes all buffered traces and returns them as a Monitoring JSON
+        payload, or None when there is nothing to upload."""
         if self._disabled or not PROTOBUF_AVAILABLE:
-            return ""
-        current_traces = []
-        while not self._traces_queue.empty():
-            try:
-                current_traces.append(self._traces_queue.get_nowait())
-            except Exception:
-                break
+            return None
+        with self._lock:
+            return self._drain_locked()
 
+    def _drain_locked(self) -> Optional[Dict[str, Any]]:
+        if not self._traces:
+            return None
+        traces = [trace for trace, _ in self._traces]
+        self._traces.clear()
+        self._buffered_bytes = 0
         monitoring = ProtoMonitoring()
         library_traces = monitoring.library_traces.add()
         library_traces.library = ProtoLibrary.PROTO_LIBRARY_CONFIDENCE
         library_traces.library_version = self.version
-        library_traces.traces.extend(current_traces)
+        library_traces.traces.extend(traces)
         monitoring.platform = ProtoPlatform.PROTO_PLATFORM_PYTHON
-        serialized = monitoring.SerializeToString()
-        encoded = base64.b64encode(serialized).decode()
-        return encoded
+        payload: Dict[str, Any] = MessageToDict(monitoring)
+        return payload

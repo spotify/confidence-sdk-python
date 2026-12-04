@@ -122,15 +122,15 @@ jobs:
 
           telemetry = Telemetry('test-version')
           telemetry.add_trace(ProtoTraceId.PROTO_TRACE_ID_RESOLVE_LATENCY, 100, ProtoStatus.PROTO_STATUS_SUCCESS)
-          header = telemetry.get_monitoring_header()
+          payload = telemetry.drain()
 
           if '${{ matrix.installation-type }}' == 'full':
               assert PROTOBUF_AVAILABLE == True, 'Protobuf should be available in full installation'
-              assert len(header) > 0, 'Header should not be empty in full installation'
+              assert payload is not None, 'Upload payload should not be empty in full installation'
               print('✅ Full installation: Telemetry enabled')
           else:
               assert PROTOBUF_AVAILABLE == False, 'Protobuf should not be available in minimal installation'
-              assert header == '', 'Header should be empty in minimal installation'
+              assert payload is None, 'Upload payload should be empty in minimal installation'
               print('✅ Minimal installation: Telemetry disabled')
           "
 

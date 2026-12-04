@@ -60,7 +60,7 @@ except ImportError:
 
 
 # Backend limit for one upload body, measured in uploaded JSON bytes.
-MAX_UPLOAD_BYTES = 768 * 1024
+MAX_UPLOAD_BYTES = 256 * 1024
 
 
 class Telemetry:

@@ -52,9 +52,9 @@ def is_primitive(field_type: Type[Any]) -> TypeGuard[Type[Primitive]]:
 def primitive_matches(value: FieldType, value_type: Type[Primitive]) -> bool:
     return (
         value_type is None
-        or (value_type is int and isinstance(value, int))
+        or (value_type is int and isinstance(value, int) and not isinstance(value, bool))
         or (value_type is int and isinstance(value, float) and value == int(value))
-        or (value_type is float and isinstance(value, (float, int)))
+        or (value_type is float and isinstance(value, (float, int)) and not isinstance(value, bool))
         or (value_type is str and isinstance(value, str))
         or (value_type is bool and isinstance(value, bool))
     )

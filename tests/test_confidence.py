@@ -34,6 +34,28 @@ class TestConfidence(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.variant, "enabled")
             self.assertEqual(result.reason, Reason.TARGETING_MATCH)
 
+    def test_resolve_numeric_rejects_bool_value(self):
+        with requests_mock.Mocker() as mock:
+            mock.post(
+                "https://resolver.confidence.dev/v1/flags:resolve",
+                json=SUCCESSFUL_FLAG_RESOLVE,
+            )
+            int_result = self.confidence.resolve_integer_details(
+                flag_key="python-flag-1.enabled",
+                default_value=-1,
+            )
+            float_result = self.confidence.resolve_float_details(
+                flag_key="python-flag-1.enabled",
+                default_value=-1.5,
+            )
+
+            self.assertEqual(int_result.value, -1)
+            self.assertEqual(int_result.reason, Reason.ERROR)
+            self.assertEqual(int_result.error_code, ErrorCode.GENERAL)
+            self.assertEqual(float_result.value, -1.5)
+            self.assertEqual(float_result.reason, Reason.ERROR)
+            self.assertEqual(float_result.error_code, ErrorCode.GENERAL)
+
     def test_resolve_failed(self):
         with requests_mock.Mocker() as mock:
             mock.post(
